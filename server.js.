@@ -1,0 +1,93 @@
+const http = require('http');
+const { WebSocketServer } = require('ws');
+
+const PORT = process.env.PORT || 3000;
+const MAX_PLAYERS = 2;
+const MAX_MSGS_PER_SEC = 90;
+const MAX_PRESENCE_KEYS = 40;
+
+const rooms = new Map();
+let nextId = 1;
+
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('BLOCK FIRE server ok · salas: ' + rooms.size);
+});
+
+const wss = new WebSocketServer({ server, maxPayload: 8 * 1024, perMessageDeflate: false });
+
+const send = (ws, o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
+
+function snapshotFor(room, selfId) {
+  const o = {};
+  room.forEach((c, id) => { if (id !== selfId) o[id] = c.p; });
+  return o;
+}
+function broadcast(room, fromId, o) {
+  const s = JSON.stringify(o);
+  room.forEach((c, id) => { if (id !== fromId && c.ws.readyState === 1) c.ws.send(s); });
+}
+function leave(ws) {
+  const room = ws.room;
+  if (!room) return;
+  room.delete(ws.id);
+  broadcast(room, ws.id, { t: 'l', i: ws.id });
+  if (room.size === 0) rooms.delete(ws.code);
+  ws.room = null;
+}
+
+wss.on('connection', (ws) => {
+  ws.id = 'u' + (nextId++);
+  ws.alive = true;
+  ws.room = null;
+  ws.win = Date.now();
+  ws.cnt = 0;
+
+  ws.on('pong', () => { ws.alive = true; });
+
+  ws.on('message', (raw) => {
+    const now = Date.now();
+    if (now - ws.win > 1000) { ws.win = now; ws.cnt = 0; }
+    if (++ws.cnt > MAX_MSGS_PER_SEC) return;
+
+    let m;
+    try { m = JSON.parse(raw.toString()); } catch (e) { return; }
+    if (!m || typeof m !== 'object') return;
+
+    if (m.t === 'join') {
+      if (ws.room) return;
+      const code = String(m.c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (code.length < 4 || code.length > 8) return send(ws, { t: 'err', m: 'Código inválido' });
+      const role = m.r === 'host' ? 'host' : 'guest';
+      let room = rooms.get(code);
+      if (role === 'host') {
+        if (room && room.size > 0) return send(ws, { t: 'err', m: 'Código já em uso, crie outra sala' });
+        room = new Map();
+        rooms.set(code, room);
+      } else {
+        if (!room || room.size === 0) return send(ws, { t: 'err', m: 'Sala não encontrada' });
+        if (room.size >= MAX_PLAYERS) return send(ws, { t: 'err', m: 'Sala cheia' });
+      }
+      ws.room = room;
+      ws.code = code;
+      room.set(ws.id, { ws, p: {}, role });
+      send(ws, { t: 'ok' });
+      send(ws, { t: 's', o: snapshotFor(room, ws.id) });
+      return;
+    }
+
+    if (m.t === 'p' && ws.room && m.d && typeof m.d === 'object' && !Array.isArray(m.d)) {
+      const me = ws.room.get(ws.id);
+      if (!me) return;
+      const d = m.d;
+      if (Object.keys(d).length > MAX_PRESENCE_KEYS) return;
+      Object.assign(me.p, d);
+      broadcast(ws.room, ws.id, { t: 'p', i: ws.id, d });
+    }
+  });
+
+  ws.on('close', () => leave(ws));
+  ws.on('error', () => { try { ws.terminate(); } catch (e) {} });
+});
+
+setInt
